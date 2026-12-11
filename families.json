@@ -119,7 +119,11 @@
     "description": "Ubuntu Server 26.04 LTS cloud image for xCompute, published and signed by xTools.",
     "upstream_url": "https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-amd64.img",
     "checksum_url": "https://cloud-images.ubuntu.com/releases/26.04/release/SHA256SUMS",
-    "checksum_format": "sha256sums"
+    "checksum_format": "sha256sums",
+    "customize": {
+      "script": "customize/no-initrd-network.sh",
+      "check": "scripts/check-initrd-no-network.sh"
+    }
   },
   {
     "slug": "almalinux-8",
