@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared helpers: attach a qcow2 cloud image with qemu-nbd and mount its
 # filesystems the way the image's own /etc/fstab lays them out (root, then
 # /boot and /boot/efi when they are separate partitions, as on Ubuntu 26.04).
@@ -10,6 +11,7 @@
 IMG_NBD="${IMG_NBD:-/dev/nbd0}"
 IMG_MNT=""
 IMG_MOUNTS=()
+IMG_NBD_PIDFILE=""
 
 # Partition device nodes can be missing where udev does not run (containers);
 # create them from sysfs so the script works the same in CI and locally.
@@ -42,13 +44,18 @@ image_mount() { # <qcow2> <mountpoint> <ro|rw>
   local qcow2="$1" mnt="$2" mode="$3" ro_flag="" root="" p spec dir label
   [ "$mode" = ro ] && ro_flag="--read-only"
   modprobe nbd max_part=16 2>/dev/null || true
-  qemu-nbd $ro_flag --connect="$IMG_NBD" "$qcow2"
-  for _ in $(seq 1 20); do
+  IMG_NBD_PIDFILE="$(mktemp)"
+  qemu-nbd $ro_flag --pid-file="$IMG_NBD_PIDFILE" --connect="$IMG_NBD" "$qcow2"
+  # sysfs, not /dev, says when the kernel has read the partition table:
+  # nodes left in /dev by an earlier attach can exist before that.
+  local dev
+  dev="$(basename "$IMG_NBD")"
+  for _ in $(seq 1 40); do
     partprobe "$IMG_NBD" 2>/dev/null || true
-    _image_partition_nodes
-    ls "$IMG_NBD"p* >/dev/null 2>&1 && break
+    ls /sys/block/"$dev"/"$dev"p* >/dev/null 2>&1 && break
     sleep 0.5
   done
+  _image_partition_nodes
   IMG_MNT="$mnt"
 
   # Root: the partition that holds an /etc/fstab.
@@ -93,12 +100,42 @@ image_bind_kernel_fs() {
   done
 }
 
+# Unmount everything, innermost first, then detach. Never a lazy unmount: a
+# filesystem detached before it is written back is shipped with a journal
+# still to replay. If something holds a mount, say what and fail.
 image_umount() {
-  local i
+  local i m rc=0
+  sync
   for ((i = ${#IMG_MOUNTS[@]} - 1; i >= 0; i--)); do
-    umount "${IMG_MOUNTS[$i]}" || umount -l "${IMG_MOUNTS[$i]}"
+    m="${IMG_MOUNTS[$i]}"
+    if ! umount "$m"; then
+      echo "image_umount: $m is busy:" >&2
+      fuser -vm "$m" >&2 || true
+      rc=1
+    fi
   done
   IMG_MOUNTS=()
+  if [ "$rc" -ne 0 ]; then
+    echo "image_umount: left $IMG_NBD attached so nothing is lost" >&2
+    return 1
+  fi
   sync
+  blockdev --flushbufs "$IMG_NBD"
   qemu-nbd --disconnect "$IMG_NBD" >/dev/null
+  # The qemu-nbd server writes the last blocks into the qcow2 after the
+  # client detaches. Wait for it to exit, or the image can be read (or the
+  # job end) before the final writes land: ext4 then reads "needs_recovery".
+  local pid
+  pid="$(cat "$IMG_NBD_PIDFILE" 2>/dev/null || true)"
+  if [ -n "$pid" ]; then
+    for _ in $(seq 1 120); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.5
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "image_umount: qemu-nbd ($pid) has not exited after detach" >&2
+      return 1
+    fi
+  fi
+  rm -f "$IMG_NBD_PIDFILE"
 }
