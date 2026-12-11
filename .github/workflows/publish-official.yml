@@ -19,6 +19,13 @@
 # ximagesd's trust bundle allowlists this workflow's identity:
 #   ^https://github\.com/xtoolsio/ximages-builds/\.github/workflows/.+@refs/(heads/main|tags/.+)$
 #
+# A family may name a customising step in families.json ("customize":
+# {"script", "check"}): the script runs inside the image offline (qemu-nbd +
+# chroot, scripts/customize-image.sh) after the upstream checksum is
+# verified, the check must then pass, and the result is what is signed.
+# Its provenance records the script and the commit it came from. Ubuntu
+# 26.04 uses this to keep the network out of its initrd (XCL-78).
+#
 # Windows Server / Windows 11 are NOT passthroughs — they are ISO-based
 # Packer builds (Track A3) and land as their own workflow.
 
@@ -35,6 +42,11 @@ on:
         description: "Image version (YYYYMMDD); defaults to today"
         required: false
         default: ""
+      dry_run:
+        description: "Build, customise, check and sign, but publish nothing"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   id-token: write   # cosign keyless signing via GitHub OIDC
@@ -69,7 +81,11 @@ jobs:
     name: publish ${{ matrix.slug }}
     env:
       FAMILY_PATH: ximages/official/${{ matrix.slug }}/${{ matrix.arch }}/${{ matrix.hypervisor }}
+      CUSTOMIZE_SCRIPT: ${{ matrix.customize && matrix.customize.script || '' }}
+      CUSTOMIZE_CHECK: ${{ matrix.customize && matrix.customize.check || '' }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Resolve version
         id: ver
         run: |
@@ -126,7 +142,26 @@ jobs:
           esac
           mkdir -p out
           mv "$FILE" out/image.qcow2
-          file out/image.qcow2 | grep -qi qcow || { echo "not a qcow2 image"; exit 1; }
+          grep -qi qcow <<<"$(file out/image.qcow2)" || { echo "not a qcow2 image"; exit 1; }
+
+      - name: Customise the image (families.json "customize")
+        if: env.CUSTOMIZE_SCRIPT != ''
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils
+          sudo modprobe nbd max_part=16
+          sudo scripts/customize-image.sh out/image.qcow2 "$CUSTOMIZE_SCRIPT"
+          # Recompress: the edited image is otherwise stored uncompressed.
+          qemu-img convert -c -O qcow2 out/image.qcow2 out/image.compressed.qcow2
+          mv out/image.compressed.qcow2 out/image.qcow2
+          ls -lh out/image.qcow2
+
+      - name: Check the customised image
+        if: env.CUSTOMIZE_SCRIPT != ''
+        run: |
+          [ -n "$CUSTOMIZE_CHECK" ] || { echo "a customised family must name a check"; exit 1; }
+          sudo "$CUSTOMIZE_CHECK" out/image.qcow2
 
       - name: Install cosign
         uses: sigstore/cosign-installer@v3
@@ -145,6 +180,11 @@ jobs:
           SHA256="$(sha256sum out/image.qcow2 | cut -d' ' -f1)"
           SIZE="$(stat -c%s out/image.qcow2)"
           IDENTITY="https://github.com/${{ github.repository }}/.github/workflows/publish-official.yml@${{ github.ref }}"
+          if [ -n "$CUSTOMIZE_SCRIPT" ]; then
+            BUILD_TYPE="https://github.com/xtoolsio/ximages-builds/upstream-customized/v1"
+          else
+            BUILD_TYPE="https://github.com/xtoolsio/ximages-builds/upstream-passthrough/v1"
+          fi
 
           jq -n \
             --arg family_id "${{ matrix.family_id }}" \
@@ -175,13 +215,17 @@ jobs:
             --arg identity "$IDENTITY" \
             --arg run "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --arg started "$NOW" \
+            --arg build_type "$BUILD_TYPE" \
+            --arg customize "$CUSTOMIZE_SCRIPT" \
+            --arg check "$CUSTOMIZE_CHECK" \
             '{"_type": "https://in-toto.io/Statement/v1",
               subject: [{name: "image.qcow2", digest: {sha256: $sha256}}],
               predicateType: "https://slsa.dev/provenance/v1",
               predicate: {
                 buildDefinition: {
-                  buildType: "https://github.com/xtoolsio/ximages-builds/upstream-passthrough/v1",
-                  externalParameters: {upstream: $upstream, upstreamChecksumSource: $checksums},
+                  buildType: $build_type,
+                  externalParameters: ({upstream: $upstream, upstreamChecksumSource: $checksums}
+                    + (if $customize == "" then {} else {customize: $customize, check: $check} end)),
                   resolvedDependencies: [{uri: $repo_uri, digest: {gitCommit: $commit}}]},
                 runDetails: {builder: {id: $identity},
                   metadata: {invocationId: $run, startedOn: $started}}}}' > out/provenance.json
@@ -199,6 +243,9 @@ jobs:
             out/manifest.json
 
       - name: Verify locally what ximagesd will verify
+        # A dry run from a branch is signed with that branch's identity, which
+        # ximagesd would (rightly) refuse; it publishes nothing, so skip it.
+        if: ${{ !inputs.dry_run || github.ref == 'refs/heads/main' }}
         run: |
           cosign verify-blob \
             --bundle out/manifest-bundle.json \
@@ -207,9 +254,11 @@ jobs:
             out/manifest.json
 
       - name: Install s3cmd
+        if: ${{ !inputs.dry_run }}
         run: sudo apt-get update -q && sudo apt-get install -y s3cmd
 
       - name: Upload to download.xtools.com (DO Spaces)
+        if: ${{ !inputs.dry_run }}
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
           put() { s3cmd put --acl-public "$@" \
@@ -226,6 +275,7 @@ jobs:
 
   index:
     needs: publish
-    if: always()   # regenerate from whatever is actually published
+    # Regenerate from whatever is actually published; a dry run published nothing.
+    if: ${{ always() && !inputs.dry_run }}
     uses: ./.github/workflows/index.yml
     secrets: inherit
